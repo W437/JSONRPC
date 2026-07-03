@@ -138,6 +138,44 @@ final class JSONRPCSessionTests: XCTestCase {
 		await fulfillment(of: [notificationExpectation], timeout: 1.0)
 	}
 
+	func testCancelledRequestResumesAndInvokesCancellationHandler() async throws {
+		let pair = DataChannel.DataSequence.makeStream()
+
+		let writeExpectation = XCTestExpectation(description: "Request Written")
+
+		// never responds, so the request stays pending until cancelled
+		let channel = DataChannel(
+			writeHandler: { _ in writeExpectation.fulfill() },
+			dataSequence: pair.stream
+		)
+
+		let session = JSONRPCSession(channel: channel)
+
+		let cancelExpectation = XCTestExpectation(description: "Cancellation Handler")
+
+		await session.setRequestCancellation { id in
+			XCTAssertEqual(id, JSONId(1))
+			cancelExpectation.fulfill()
+		}
+
+		let requestTask = Task<TestResponse, Error> {
+			try await session.sendRequest("hello", method: "mymethod")
+		}
+
+		await fulfillment(of: [writeExpectation], timeout: 1.0)
+
+		requestTask.cancel()
+
+		guard case .failure(let error) = await requestTask.result else {
+			XCTFail("cancelled request must not succeed")
+			return
+		}
+
+		XCTAssertTrue(error is CancellationError, "expected CancellationError, got \(error)")
+
+		await fulfillment(of: [cancelExpectation], timeout: 1.0)
+	}
+
 	func testNullResultResponse() async throws {
 		let expectedResponse = TestResponse(id: 1, result: nil)
 

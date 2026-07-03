@@ -56,6 +56,7 @@ public actor JSONRPCSession {
 	private let eventContinuation: EventSequence.Continuation
 	private var responders = [String: MessageResponder]()
 	private var channelClosed = false
+	private var requestCancellationHandler: (@Sendable (JSONId) async -> Void)?
 
 	public let eventSequence: EventSequence
 
@@ -169,6 +170,30 @@ public actor JSONRPCSession {
 		}
 	}
 
+	/// Install a handler invoked with a request's id after that request's awaiting task
+	/// is cancelled.
+	///
+	/// The awaiter is resumed with `CancellationError` and the pending responder is
+	/// discarded before the handler runs. Plain JSON-RPC has no standard cancel, so it is
+	/// up to a protocol layer (e.g. LSP's `$/cancelRequest`) to tell the peer to stop work.
+	public func setRequestCancellation(handler: @escaping @Sendable (JSONId) async -> Void) {
+		self.requestCancellationHandler = handler
+	}
+
+	private func cancelPendingRequest(id: JSONId) {
+		guard let responder = responders.removeValue(forKey: id.description) else {
+			return
+		}
+
+		responder(.failure(CancellationError()))
+
+		if let handler = requestCancellationHandler {
+			Task {
+				await handler(id)
+			}
+		}
+	}
+
 	private func dispatchResponse(_ message: AnyJSONRPCResponse, originalData data: Data) throws {
 		let key = message.id.description
 
@@ -189,15 +214,26 @@ extension JSONRPCSession {
 			throw ProtocolTransportError.dataStreamClosed
 		}
 
-		return try await withCheckedThrowingContinuation({ continuation in
-			// make sure not to capture self
-			self.sendDataRequest(params, method: method) { [weak self] result in
-				guard self != nil else {
-					continuation.resume(throwing: ProtocolTransportError.abandonedRequest)
-					return
-				}
+		let issuedId = generateID()
 
-				continuation.resume(with: result)
+		return try await withTaskCancellationHandler(operation: {
+			try await withCheckedThrowingContinuation({ continuation in
+				// make sure not to capture self
+				self.sendDataRequest(params, method: method, id: issuedId) { [weak self] result in
+					guard self != nil else {
+						continuation.resume(throwing: ProtocolTransportError.abandonedRequest)
+						return
+					}
+
+					continuation.resume(with: result)
+				}
+			})
+		}, onCancel: {
+			// The responder is always stored before this can hop onto the actor: the
+			// continuation body runs synchronously while the actor is held, so there is
+			// no cancel-before-registration race.
+			Task {
+				await self.cancelPendingRequest(id: issuedId)
 			}
 		})
 	}
@@ -244,11 +280,9 @@ extension JSONRPCSession {
 
 extension JSONRPCSession {
 	private func sendDataRequest<Request>(
-		_ params: Request, method: String,
+		_ params: Request, method: String, id issuedId: JSONId,
 		responseHandler: @escaping MessageResponder
 	) where Request: Encodable {
-		let issuedId = generateID()
-
 		let request = JSONRPCRequest(id: issuedId, method: method, params: params)
 
 		// make sure to store the responser *first*, before sending the message. This prevents a race where the response comes in so fast we aren't yet waiting for it
