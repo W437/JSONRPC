@@ -176,6 +176,62 @@ final class JSONRPCSessionTests: XCTestCase {
 		await fulfillment(of: [cancelExpectation], timeout: 1.0)
 	}
 
+	/// A write that fails *after* its responder was consumed must not resume the awaiter a
+	/// second time. Without the guard in `sendDataRequest`, this traps the whole test
+	/// process ("continuation resumed more than once") rather than failing an assertion.
+	func testWriteFailureAfterCancellationDoesNotResumeTwice() async throws {
+		struct WriteFailure: Error {}
+
+		let pair = DataChannel.DataSequence.makeStream()
+		let release = AsyncStream<Void>.makeStream()
+
+		let writeExpectation = XCTestExpectation(description: "Request Written")
+
+		// holds the write open so it is still in flight when the request is cancelled,
+		// then fails it — the exact ordering seen in the wild when a language server
+		// exits while a request is being written
+		let channel = DataChannel(
+			writeHandler: { _ in
+				writeExpectation.fulfill()
+
+				for await _ in release.stream { break }
+
+				throw WriteFailure()
+			},
+			dataSequence: pair.stream
+		)
+
+		let session = JSONRPCSession(channel: channel)
+
+		let cancelExpectation = XCTestExpectation(description: "Cancellation Handler")
+
+		await session.setRequestCancellation { _ in
+			cancelExpectation.fulfill()
+		}
+
+		let requestTask = Task<TestResponse, Error> {
+			try await session.sendRequest("hello", method: "mymethod")
+		}
+
+		await fulfillment(of: [writeExpectation], timeout: 1.0)
+
+		requestTask.cancel()
+
+		// the handler runs after the awaiter has already been resumed with
+		// CancellationError, so releasing the write now is the double-resume window
+		await fulfillment(of: [cancelExpectation], timeout: 1.0)
+
+		release.continuation.yield(())
+		release.continuation.finish()
+
+		guard case .failure(let error) = await requestTask.result else {
+			XCTFail("cancelled request must not succeed")
+			return
+		}
+
+		XCTAssertTrue(error is CancellationError, "expected CancellationError, got \(error)")
+	}
+
 	func testNullResultResponse() async throws {
 		let expectedResponse = TestResponse(id: 1, result: nil)
 

@@ -296,10 +296,15 @@ extension JSONRPCSession {
 			do {
 				try await encodeAndWrite(request)
 			} catch {
-				responseHandler(.failure(error))
+				// The responder may already have been consumed while this write was in
+				// flight — `cancelPendingRequest` and `readSequenceFinished` both resume
+				// and remove it. Resuming a continuation twice traps, so report the write
+				// failure only if this request is still pending.
+				guard self.responders.removeValue(forKey: key) != nil else {
+					return
+				}
 
-				self.responders[key] = nil
-				return
+				responseHandler(.failure(error))
 			}
 		}
 	}
